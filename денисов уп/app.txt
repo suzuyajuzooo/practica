@@ -1,0 +1,425 @@
+import sys
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import pandas as pd
+from datetime import datetime
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
+    QTableWidget, QTableWidgetItem, QPushButton, QLabel, QLineEdit, 
+    QComboBox, QMessageBox, QTabWidget, QFileDialog, QFormLayout, QTextEdit
+)
+from PyQt6.QtCore import Qt
+
+# --- НАСТРОЙКА ПОДКЛЮЧЕНИЯ К ПОСТГРЕСУ ---
+DB_CONFIG = {
+    "dbname": "autoservice_db",
+    "user": "user_isp231_04",       # Ваш пользователь pgAdmin
+    "password": "7d5005157ec6",   # Ваш пароль от pgAdmin
+    "host": "10.115.0.125",
+    "port": "5433"
+}
+
+class AutoServiceApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Запись клиентов автосервиса (Desktop)")
+        self.resize(1100, 650)
+        
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        
+        self.init_orders_tab()
+        self.init_clients_tab()
+        self.init_admin_tab()
+        
+        self.load_orders()
+        self.load_clients()
+
+    def get_db_connection(self):
+        return psycopg2.connect(**DB_CONFIG)
+
+    # ==========================================
+    # ВКЛАДКА 1: ЗАКАЗ-НАРЯДЫ (Просмотр и управление)
+    # ==========================================
+    def init_orders_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        top_layout = QHBoxLayout()
+        top_layout.addWidget(QLabel("Фильтр по статусу:"))
+        self.status_filter = QComboBox()
+        self.status_filter.addItems(["Все", "В обработке", "В работе", "Выполнен", "Оплачен"])
+        self.status_filter.currentTextChanged.connect(self.load_orders)
+        top_layout.addWidget(self.status_filter)
+        
+        btn_refresh = QPushButton("Обновить")
+        btn_refresh.clicked.connect(self.load_orders)
+        top_layout.addWidget(btn_refresh)
+        
+        top_layout.addStretch()
+        
+        self.btn_complete = QPushButton("Отметить как 'Выполнен'")
+        self.btn_complete.clicked.connect(self.change_order_status)
+        top_layout.addWidget(self.btn_complete)
+        
+        layout.addLayout(top_layout)
+        
+        self.orders_table = QTableWidget()
+        self.orders_table.setColumnCount(6)
+        self.orders_table.setHorizontalHeaderLabels([
+            "ID", "Клиент", "Автомобиль (Гос. номер)", "Описание работ", "Сумма (руб)", "Статус"
+        ])
+        self.orders_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        layout.addWidget(self.orders_table)
+        
+        doc_layout = QHBoxLayout()
+        btn_docx = QPushButton("Печать Заказ-наряда (.docx)")
+        btn_docx.clicked.connect(self.export_to_docx)
+        btn_xlsx = QPushButton("Журнал выполненных работ (.xlsx)")
+        btn_xlsx.clicked.connect(self.export_to_xlsx)
+        
+        doc_layout.addWidget(btn_docx)
+        doc_layout.addWidget(btn_xlsx)
+        layout.addLayout(doc_layout)
+        
+        widget.setLayout(layout)
+        self.tabs.addTab(widget, "📋 Заказ-наряды")
+
+    def load_orders(self):
+        status = self.status_filter.currentText()
+        query = """
+            SELECT o.id, cl.full_name, CONCAT(c.brand, ' ', c.model, ' (', c.license_plate, ')') as car_info, 
+                   o.description, o.total_cost, o.status
+            FROM orders o
+            JOIN cars c ON o.car_id = c.id
+            JOIN clients cl ON c.client_id = cl.id
+        """
+        if status != "Все":
+            query += f" WHERE o.status = '{status}'"
+        query += " ORDER BY o.id DESC"
+        
+        try:
+            conn = self.get_db_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            
+            self.orders_table.setRowCount(0)
+            for i, row in enumerate(rows):
+                self.orders_table.insertRow(i)
+                self.orders_table.setItem(i, 0, QTableWidgetItem(str(row['id'])))
+                self.orders_table.setItem(i, 1, QTableWidgetItem(row['full_name']))
+                self.orders_table.setItem(i, 2, QTableWidgetItem(row['car_info']))
+                self.orders_table.setItem(i, 3, QTableWidgetItem(row['description']))
+                self.orders_table.setItem(i, 4, QTableWidgetItem(str(row['total_cost'])))
+                self.orders_table.setItem(i, 5, QTableWidgetItem(row['status']))
+            
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка БД", f"Не удалось загрузить заказы: {e}")
+
+    def change_order_status(self):
+        selected = self.orders_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "Внимание", "Выберите строку в таблице заказ-нарядов!")
+            return
+        
+        order_id = self.orders_table.item(selected, 0).text()
+        try:
+            conn = self.get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE orders SET status = 'Выполнен', completion_at = %s WHERE id = %s",
+                (datetime.now(), order_id)
+            )
+            conn.commit()
+            cursor.close()
+            conn.close()
+            QMessageBox.information(self, "Успех", f"Заказ №{order_id} переведен в статус 'Выполнен'")
+            self.load_orders()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Не удалось обновить статус: {e}")
+
+    # ==========================================
+    # ВКЛАДКА 2: РЕГИСТРАЦИЯ КЛИЕНТОВ, АВТО И ЗАКАЗОВ
+    # ==========================================
+    def init_clients_tab(self):
+        widget = QWidget()
+        main_layout = QHBoxLayout()
+        
+        # Левая часть — Формы добавления
+        left_layout = QVBoxLayout()
+        
+        # Форма 1: Новый клиент + Авто
+        form_widget = QWidget()
+        form_layout = QFormLayout()
+        form_layout.addRow(QLabel("<h3>Шаг 1: Новый клиент и авто</h3>"))
+        
+        self.input_name = QLineEdit()
+        self.input_phone = QLineEdit()
+        form_layout.addRow("ФИО Клиента:", self.input_name)
+        form_layout.addRow("Телефон:", self.input_phone)
+        
+        self.input_brand = QLineEdit()
+        self.input_model = QLineEdit()
+        self.input_plate = QLineEdit()
+        form_layout.addRow("Марка авто:", self.input_brand)
+        form_layout.addRow("Модель авто:", self.input_model)
+        form_layout.addRow("Гос. номер:", self.input_plate)
+        
+        btn_save = QPushButton("Зарегистрировать клиента и авто")
+        btn_save.clicked.connect(self.register_client_and_car)
+        form_layout.addRow(btn_save)
+        form_widget.setLayout(form_layout)
+        left_layout.addWidget(form_widget)
+        
+        # Форма 2: Создание заказ-наряда для выбранного в таблице авто
+        order_form_widget = QWidget()
+        order_form_layout = QFormLayout()
+        order_form_layout.addRow(QLabel("<h3>Шаг 2: Создать заказ-наряд</h3>"))
+        order_form_layout.addRow(QLabel("<i>выберите машину в таблице справа -></i>"))
+        
+        self.input_desc = QTextEdit()
+        self.input_desc.setMaximumHeight(60)
+        self.input_cost = QLineEdit()
+        order_form_layout.addRow("Описание работ:", self.input_desc)
+        order_form_layout.addRow("Стоимость (руб):", self.input_cost)
+        
+        btn_make_order = QPushButton("Создать заказ-наряд")
+        btn_make_order.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold;")
+        btn_make_order.clicked.connect(self.create_new_order)
+        order_form_layout.addRow(btn_make_order)
+        order_form_widget.setLayout(order_form_layout)
+        left_layout.addWidget(order_form_widget)
+        
+        main_layout.addLayout(left_layout, stretch=1)
+        
+        # Правая часть — Таблица связок клиентов и их автомобилей
+        self.clients_table = QTableWidget()
+        self.clients_table.setColumnCount(5)
+        self.clients_table.setHorizontalHeaderLabels(["ID Авто", "ФИО Владельца", "Телефон", "Автомобиль", "Гос. номер"])
+        self.clients_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        main_layout.addWidget(self.clients_table, stretch=2)
+        
+        widget.setLayout(main_layout)
+        self.tabs.addTab(widget, "👤 Клиенты и Авто")
+
+    def load_clients(self):
+        # Загружаем авто вместе с их владельцами, чтобы знать, к какому ID привязывать заказ
+        try:
+            conn = self.get_db_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute("""
+                SELECT c.id as car_id, cl.full_name, cl.phone, 
+                       CONCAT(c.brand, ' ', c.model) as car_model, c.license_plate 
+                FROM cars c
+                JOIN clients cl ON c.client_id = cl.id
+                ORDER BY c.id DESC
+            """)
+            rows = cursor.fetchall()
+            
+            self.clients_table.setRowCount(0)
+            for i, row in enumerate(rows):
+                self.clients_table.insertRow(i)
+                self.clients_table.setItem(i, 0, QTableWidgetItem(str(row['car_id'])))
+                self.clients_table.setItem(i, 1, QTableWidgetItem(row['full_name']))
+                self.clients_table.setItem(i, 2, QTableWidgetItem(row['phone']))
+                self.clients_table.setItem(i, 3, QTableWidgetItem(row['car_model']))
+                self.clients_table.setItem(i, 4, QTableWidgetItem(row['license_plate']))
+            
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print(f"Ошибка загрузки клиентов: {e}")
+
+    def register_client_and_car(self):
+        name = self.input_name.text().strip()
+        phone = self.input_phone.text().strip()
+        brand = self.input_brand.text().strip()
+        model = self.input_model.text().strip()
+        plate = self.input_plate.text().strip()
+        
+        if not (name and phone and brand and model and plate):
+            QMessageBox.warning(self, "Валидация", "Заполните все поля регистрационной формы!")
+            return
+            
+        try:
+            conn = self.get_db_connection()
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "INSERT INTO clients (full_name, phone) VALUES (%s, %s) RETURNING id",
+                (name, phone)
+            )
+            client_id = cursor.fetchone()[0]
+            
+            cursor.execute(
+                "INSERT INTO cars (client_id, brand, model, license_plate) VALUES (%s, %s, %s, %s)",
+                (client_id, brand, model, plate)
+            )
+            
+            conn.commit()
+            cursor.close()
+            conn.close()
+            
+            QMessageBox.information(self, "Успех", "Клиент и автомобиль успешно зарегистрированы!")
+            
+            self.input_name.clear()
+            self.input_phone.clear()
+            self.input_brand.clear()
+            self.input_model.clear()
+            self.input_plate.clear()
+            
+            self.load_clients()
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка транзакции", f"Данные не сохранены: {e}")
+
+    def create_new_order(self):
+        # Метод добавления заказ-наряда из интерфейса
+        selected = self.clients_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "Внимание", "Сначала выберите автомобиль в таблице справа, для которого создается заказ!")
+            return
+            
+        car_id = self.clients_table.item(selected, 0).text()
+        desc = self.input_desc.toPlainText().strip()
+        cost_str = self.input_cost.text().strip()
+        
+        if not desc or not cost_str:
+            QMessageBox.warning(self, "Валидация", "Заполните описание работ и стоимость!")
+            return
+            
+        try:
+            cost = float(cost_str)
+            conn = self.get_db_connection()
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "INSERT INTO orders (car_id, description, total_cost, status) VALUES (%s, %s, %s, 'В обработке')",
+                (car_id, desc, cost)
+            )
+            
+            conn.commit()
+            cursor.close()
+            conn.close()
+            
+            QMessageBox.information(self, "Успех", "Заказ-наряд успешно добавлен!")
+            self.input_desc.clear()
+            self.input_cost.clear()
+            
+            # Переключаемся на первую вкладку и обновляем таблицу
+            self.tabs.setCurrentIndex(0)
+            self.load_orders()
+            
+        except ValueError:
+            QMessageBox.warning(self, "Ошибка ввода", "Стоимость должна быть числом!")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка БД", f"Не удалось создать заказ: {e}")
+
+    # ==========================================
+    # ВКЛАДКА 3: ИМПОРТ И ПРАВА АДМИНИСТРАТОРА
+    # ==========================================
+    def init_admin_tab(self):
+        widget = QWidget()
+        layout = QVBoxLayout()
+        
+        layout.addWidget(QLabel("<h2>Управление справочниками и импортом</h2>"))
+        layout.addWidget(QLabel("Пункт 47: Загрузка актуального прейскуранта услуг из внешних Excel файлов."))
+        
+        btn_import = QPushButton("Выбрать .xlsx файл и импортировать цены")
+        btn_import.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
+        btn_import.clicked.connect(self.import_excel_prices)
+        layout.addWidget(btn_import)
+        
+        layout.addStretch()
+        widget.setLayout(layout)
+        self.tabs.addTab(widget, "⚙️ Администрирование")
+
+    def import_excel_prices(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Открыть прейскурант", "", "Excel Files (*.xlsx)")
+        if not file_path:
+            return
+            
+        try:
+            df = pd.read_excel(file_path)
+            required_cols = ['Код услуги', 'Наименование услуги', 'Стоимость']
+            if not all(col in df.columns for col in required_cols):
+                QMessageBox.critical(self, "Ошибка формата", f"Таблица должна содержать столбцы: {required_cols}")
+                return
+                
+            conn = self.get_db_connection()
+            cursor = conn.cursor()
+            
+            success_count = 0
+            for _, row in df.iterrows():
+                cursor.execute("""
+                    INSERT INTO services (service_code, service_name, price)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (service_code) 
+                    DO UPDATE SET service_name = EXCLUDED.service_name, price = EXCLUDED.price
+                """, (str(row['Код услуги']), str(row['Наименование услуги']), float(row['Стоимость'])))
+                success_count += 1
+                
+            conn.commit()
+            cursor.close()
+            conn.close()
+            
+            QMessageBox.information(self, "Успех", f"Импорт завершен! Обработано позиций: {success_count}")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка импорта", f"Ошибка при разборе файла: {e}")
+
+    # ==========================================
+    # МОДУЛИ ПЕЧАТИ И ЭКСПОРТА (Пункт 46)
+    # ==========================================
+    def export_to_docx(self):
+        selected = self.orders_table.currentRow()
+        if selected < 0:
+            QMessageBox.warning(self, "Экспорт", "Выберите заказ для печати!")
+            return
+            
+        from docx import Document
+        order_id = self.orders_table.item(selected, 0).text()
+        client = self.orders_table.item(selected, 1).text()
+        car = self.orders_table.item(selected, 2).text()
+        desc = self.orders_table.item(selected, 3).text()
+        cost = self.orders_table.item(selected, 4).text()
+        
+        doc = Document()
+        doc.add_heading(f"ЗАКАЗ-НАРЯД № {order_id}", level=1)
+        doc.add_paragraph(f"Дата формирования: {datetime.now().strftime('%d.%m.%Y')}")
+        doc.add_paragraph(f"Заказчик: {client}")
+        doc.add_paragraph(f"Транспортное средство: {car}")
+        doc.add_heading("Перечень заявленных неисправностей и работ:", level=2)
+        doc.add_paragraph(desc)
+        doc.add_heading(f"Итоговая стоимость: {cost} руб.", level=2)
+        
+        file_path, _ = QFileDialog.getSaveFileName(self, "Сохранить заказ-наряд", f"Заказ_{order_id}.docx", "Word Documents (*.docx)")
+        if file_path:
+            doc.save(file_path)
+            QMessageBox.information(self, "Успех", "Документ .docx сохранен!")
+
+    def export_to_xlsx(self):
+        status = self.status_filter.currentText()
+        query = "SELECT id, description, total_cost, status, created_at FROM orders"
+        if status != "Все":
+            query += f" WHERE status = '{status}'"
+            
+        try:
+            conn = self.get_db_connection()
+            df = pd.read_sql(query, conn)
+            conn.close()
+            
+            file_path, _ = QFileDialog.getSaveFileName(self, "Сохранить журнал", "Журнал_работ.xlsx", "Excel Files (*.xlsx)")
+            if file_path:
+                df.to_excel(file_path, index=False)
+                QMessageBox.information(self, "Успех", "Журнал .xlsx успешно выгружен!")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка выгрузки", f"{e}")
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = AutoServiceApp()
+    window.show()
+    sys.exit(app.exec())
